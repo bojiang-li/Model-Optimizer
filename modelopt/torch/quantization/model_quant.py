@@ -44,6 +44,7 @@ from modelopt.torch.quantization.conversion import (
     set_quantizer_by_cfg,
 )
 from modelopt.torch.utils import atomic_print, restore_training_modes, safe_load, safe_save
+from modelopt.torch.utils.moe import expert_parallel_mesh
 
 from . import model_calib
 from ._auto_quantize_cost import COST_MODEL_KV_CACHE
@@ -69,7 +70,12 @@ from .mode import QuantizeModeRegistry, _rank_local_calibrations, get_modelike_f
 from .nn import AnyQuantizer, QuantModule, SequentialQuantizer, TensorQuantizer
 from .qtensor import QTensorWrapper
 from .utils import is_quantized, weight_attr_names
-from .utils.core_utils import _get_fsdp2_mesh, _group_ranks
+from .utils.core_utils import (
+    _expert_module_names,
+    _get_fsdp2_mesh,
+    _group_ranks,
+    _routed_expert_dtensors,
+)
 from .utils.weight_cache import _suspend_weight_cache
 
 __all__ = [
@@ -87,6 +93,39 @@ __all__ = [
     "quantize",
     "temporarily_fold_weights",
 ]
+
+
+def _expert_parallel_mesh_of(model: nn.Module, ep_mesh) -> tuple[list[int], str]:
+    """The ranks ``ep_mesh`` spans, in order, and its communicator's name.
+
+    The all-to-all forwards re-planted over it pair this rank's experts with the mesh's ranks, in
+    its order: a mesh over other ranks or in another order than the routed experts' expert-parallel
+    group would pair them with other ranks' experts, so it is refused.
+    """
+    ranks = ep_mesh.mesh.flatten().tolist()
+    for name in _expert_module_names(model):
+        group = model.get_submodule(name)._parallel_state.expert_model_parallel_group
+        if _group_ranks(group) != ranks:
+            raise ValueError(
+                f"The model's expert-parallel mesh spans ranks {ranks}, not its routed experts' "
+                f"expert-parallel group {_group_ranks(group)} ({name}). Pass the model "
+                "load_pretrained returned, with its mesh."
+            )
+    return ranks, ep_mesh.get_group().group_name
+
+
+def _refuse_unlike_meshes(meshes: list) -> None:
+    """Refuse ranks that hold one expert-parallel mesh over different communicators.
+
+    ``meshes`` is every rank's :func:`_expert_parallel_mesh_of`, or ``None``: the ranks a mesh spans
+    run its all-to-alls together, so they must all hold it over the same communicator.
+    """
+    for mesh in meshes:
+        if mesh is not None and any(meshes[other] != mesh for other in mesh[0]):
+            raise ValueError(
+                f"Ranks {mesh[0]} hold their expert-parallel mesh over different communicators. "
+                "Pass every rank the model load_pretrained returned, with its mesh."
+            )
 
 
 def _names_the_experts_groups(
@@ -1196,8 +1235,10 @@ def auto_quantize(
 
     .. note::
 
-        On a model distributed over several ranks -- data-parallel or FSDP2-sharded -- every rank
-        calls ``auto_quantize`` on its own share of the data, and must run the same number of
+        On a model distributed over several ranks -- data-parallel, FSDP2-sharded, or with its
+        routed experts sharded expert-parallel as
+        :func:`~modelopt.torch.utils.plugins.model_load_utils.load_pretrained` loads one -- every
+        rank calls ``auto_quantize`` on its own share of the data, and must run the same number of
         calibration and scoring batches. The scores are summed over the ranks, so every rank
         picks the same formats: those one process would pick scoring every rank's batches as they
         are, with the same loss, except where the order of the floating-point sums tips a near tie.
@@ -1225,15 +1266,6 @@ def auto_quantize(
             ):
                 raise TypeError("`quantization_formats` must be a sequence of formats.")
             quantization_formats = list(quantization_formats)  # one failing to read fails here
-        plan = dist.recorded_distribution_plan(model)
-        if plan is not None and plan.is_expert_parallel:  # before anything converts the model
-            raise NotImplementedError(
-                f"auto_quantize does not support a model whose experts are sharded over "
-                f"{plan.ep_size} ranks yet: its forwards would run the experts without the "
-                "expert-parallel forwards that quantization replaces and distributed_forward_loop "
-                "restores. Quantize it with mtq.quantize through distributed_forward_loop, or "
-                "AutoQuantize in a single process."
-            )
         _parse_variables()
         _, options = _parse_auto_quantize_method(method)
         kv_search = constraints is not None and constraints.get("cost_model") == COST_MODEL_KV_CACHE
@@ -1245,6 +1277,15 @@ def auto_quantize(
             )
         if kv_search and options:
             raise ValueError("cost_model='kv_cache' does not accept method-specific options.")
+        plan = dist.recorded_distribution_plan(model)
+        # Before anything converts the model.
+        if kv_search and plan is not None and plan.is_expert_parallel:
+            raise NotImplementedError(
+                "KV-cache AutoQuantize does not support a model whose experts are sharded over "
+                f"{plan.ep_size} ranks yet: its forwards would run the experts without the "
+                "expert-parallel forwards that quantization replaces. Search the KV cache in a "
+                "single process."
+            )
         return kv_search
 
     def refuse_other_routes(routes: list[bool]) -> bool:
@@ -1343,11 +1384,26 @@ def auto_quantize(
             "search_config": searcher.sanitize_search_config(search_config),
         }
 
+    plan = dist.recorded_distribution_plan(model)
+    ep_mesh = None
     prepared: dict[str, Any] = {}
 
-    def check_setup() -> None:
+    def check_setup() -> tuple[list[int], str] | None:
+        nonlocal ep_mesh
         # The search's inputs first: a rank refusing its own alone would leave the others waiting.
         prepared.update(prepare())
+        # Before anything converts the model: an expert-parallel plan without its mesh raises here.
+        ep_mesh = (
+            expert_parallel_mesh(model) if plan is not None and plan.is_expert_parallel else None
+        )
+        mesh = _expert_parallel_mesh_of(model, ep_mesh) if ep_mesh is not None else None
+        # The all-to-all forward reads each rank's experts along their first dim.
+        if ep_mesh is not None and not all(_routed_expert_dtensors(model).values()):
+            raise NotImplementedError(
+                "Expert-parallel AutoQuantize supports routed experts sharded on their first dim, "
+                "the experts', over their expert-parallel group, as load_pretrained loads them; "
+                "this rank holds one sharded otherwise."
+            )
         for quant_cfg, name in prepared["formats"]:
             recipe = QuantRecipe(quant_cfg, name=name)
             algo = recipe.config.algorithm
@@ -1363,11 +1419,12 @@ def auto_quantize(
             _refuse_awq_on_a_sharded_fsdp2_model(model, algo, candidate=name)
             _refuse_unsupported_distributed_calibration(model, algo)
             _refuse_layerwise_dirs(recipe, prepared["rewrites_weights"])
+        return mesh
 
-    # Each rank checks its own inputs and model in one collective: a rank refusing alone would leave
-    # the others waiting in the search.
+    # Each rank checks its own inputs and model in one collective: a rank refusing alone, e.g. one
+    # missing the mesh or naming other experts' groups, would leave the others waiting in the search.
     if dist.is_distributed_run():
-        dist.all_reduce("AutoQuantize setup", check_setup, lambda _: None)
+        dist.all_reduce("AutoQuantize setup", check_setup, _refuse_unlike_meshes)
     else:
         check_setup()
     searcher = prepared["searcher"]
@@ -1394,6 +1451,9 @@ def auto_quantize(
             mode="auto_quantize",
             registry=QuantizeModeRegistry,
         )
+        # Quantizer insertion dropped the routed experts' all-to-all forwards, which the search's
+        # calibration and scoring forwards need.
+        dist.reinstall_a2a_forwards(model, ep_mesh)
         # Disable all quantizers; AutoQuantize will enable the needed ones
         set_quantizer_by_cfg(model, [{"quantizer_name": "*", "enable": False}])
         if processed_fixed_quantization_config is not None:
