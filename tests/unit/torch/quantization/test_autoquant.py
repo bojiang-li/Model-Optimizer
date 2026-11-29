@@ -15,13 +15,18 @@
 
 import copy
 import io
+import os
 import warnings
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
+from _test_utils.torch.distributed.utils import bounded_collectives
 from _test_utils.torch.quantization.models import SimpleConv, SimpleConvLinear, SimpleLinear
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
 
 import modelopt.torch.opt as mto
 import modelopt.torch.quantization as mtq
@@ -33,6 +38,7 @@ from modelopt.torch.quantization._auto_quantize_cost import (
     get_auto_quantize_cost_model,
     infer_active_moe_expert_ratio,
 )
+from modelopt.torch.quantization._auto_quantize_shapley import AutoQuantizeAumannShapleySearcher
 from modelopt.torch.quantization.algorithms import (
     AutoQuantizeGradientSearcher,
     QuantRecipe,
@@ -42,11 +48,15 @@ from modelopt.torch.quantization.algorithms import (
     _get_kl_div_loss,
     _get_log_prob,
     _module_search_space_signature,
+    _refuse_unlike_layouts,
+    _save_together,
+    _weight_layouts_by_group,
     estimate_quant_compression,
 )
 from modelopt.torch.quantization.config import _base_disable_all, _default_disabled_quantizer_cfg
+from modelopt.torch.quantization.nn import TensorQuantizer
 from modelopt.torch.utils import safe_load, safe_save
-from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState
+from modelopt.torch.utils.distributed import DistributedProcessGroup, ParallelState, all_reduce
 
 
 class _AttentionLayer(torch.nn.Module):
@@ -928,6 +938,13 @@ def test_format_shards_merge_into_the_unsharded_search(tmp_path, monkeypatch, me
     search(fewer, (1, 2), score_steps=1)
     with pytest.raises(ValueError, match="num_score_steps"):
         model_quant.merge_auto_quantize_checkpoints([shards[0], fewer], str(tmp_path / "x.pth"))
+    # A shard another rank wrote holds that rank's calibration, e.g. its own experts'.
+    other_rank = tmp_path / "other_rank.pth"
+    safe_save({**safe_load(shards[1]), "checkpoint_rank": 1}, other_rank)
+    with pytest.raises(ValueError, match=r"search setups \(checkpoint_rank\)"):
+        model_quant.merge_auto_quantize_checkpoints(
+            [shards[0], other_rank], str(tmp_path / "w.pth")
+        )
     # So are shards that recorded no counts, as earlier versions saved them.
     unlabeled = [tmp_path / f"unlabeled{i}.pth" for i in range(2)]
     for shard, path in zip(shards, unlabeled):
@@ -1142,6 +1159,490 @@ def test_data_parallel_auto_quantize(cpu_dist_workers):
     cpu_dist_workers.run(_test_data_parallel_auto_quantize)
 
 
+class _Branchy(torch.nn.Module):
+    """A trunk every batch runs, and a branch only the batches asking for it run."""
+
+    def __init__(self):
+        super().__init__()
+        self.trunk = torch.nn.Linear(16, 16)
+        self.branch = torch.nn.Linear(16, 16)
+
+    def forward(self, batch):
+        out = self.trunk(batch["x"])
+        return self.branch(out) if batch["branch"] else out
+
+
+def _test_scores_of_a_module_one_rank_never_runs(rank, size):
+    torch.manual_seed(0)
+    # As many batches on every rank, but only rank 0's run the branch.
+    x = torch.randn(2, 16, generator=torch.Generator().manual_seed(rank))
+    with bounded_collectives():
+        _, state = mtq.auto_quantize(
+            _Branchy(),
+            constraints={"effective_bits": 11.0},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG],
+            data_loader=[{"x": x, "branch": rank == 0}],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, batch: output.square().sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+        )
+        stats = [None] * size
+        torch.distributed.all_gather_object(stats, state["candidate_stats"])
+    assert stats[0] == stats[1]
+    assert any(stats[0]["branch.quant_recipe"]["scores"])  # rank 0's, rank 1 adding zero
+
+
+def test_scores_of_a_module_one_rank_never_runs(cpu_dist_workers):
+    cpu_dist_workers.run(_test_scores_of_a_module_one_rank_never_runs)
+
+
+def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_file):
+    torch.manual_seed(rank)
+    data_loader = [SimpleLinear().get_input() for _ in range(2)]
+
+    def search(checkpoint=directory, disabled_layers=None, formats=(mtq.INT8_SMOOTHQUANT_CFG,)):
+        mtq.auto_quantize(
+            SimpleLinear(),
+            constraints={"effective_bits": 11.0},
+            quantization_formats=list(formats),
+            data_loader=data_loader,
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, data: output.sum(),
+            num_calib_steps=2,
+            num_score_steps=2,
+            method="aumann_shapley" if rank1_file == "other_scoring" else None,
+            checkpoint=str(checkpoint),
+            disabled_layers=disabled_layers,
+        )
+
+    if rank1_file == "other_disabled_layers_fresh":  # rank 1 starts the search with other arguments
+        with bounded_collectives(), pytest.raises(ValueError, match="same arguments"):
+            search(disabled_layers=["*net.2*"] if rank == 1 else None)
+        return
+    rng = torch.get_rng_state()
+    search()
+    if rank1_file == "other_run":  # the same search again: only the search's ID tells them apart
+        torch.set_rng_state(rng)
+        search(directory / "other_run")
+    if rank1_file == "legacy_other_calibration":  # files that record no run, the other on new data
+        search(directory / "other_run")
+        for path in (directory / f"rank{rank}.pth", directory / "other_run" / f"rank{rank}.pth"):
+            state = safe_load(path)
+            for key in ("checkpoint_rank", "checkpoint_world_size", "distribution_plan"):
+                state.pop(key)
+            for key in ("parallel_layout", "search_id"):
+                state.pop(key)
+            safe_save({**state, "candidate_stats": {}}, path)  # calibrated, not yet scored
+    if rank1_file == "of_a_larger_run":  # ranks 0 and 1 of a run of four, no plan recorded
+        path = directory / f"rank{rank}.pth"
+        safe_save({**safe_load(path), "checkpoint_world_size": 4}, path)
+    elif rank1_file == "under_other_groups":  # its groups' sizes, but one module's shard another
+        path = directory / f"rank{rank}.pth"
+        layout = safe_load(path)["parallel_layout"]
+        # Module by module, which ranks each group holds, in order, not only how many.
+        assert [groups for _, groups in layout] == [(("dp", (0, 1)),)] * len(layout)
+        name, _ = layout[0]
+        other = ((name, (("dp", (1, 0)),)), *layout[1:])
+        safe_save({**safe_load(path), "parallel_layout": other}, path)
+    elif rank1_file == "other_formats":  # its file intact, resumed with other formats
+        pass
+    elif rank == 1:
+        path = directory / "rank1.pth"
+        if rank1_file == "missing":
+            path.unlink()
+        elif rank1_file == "truncated":  # by an interrupted save
+            path.write_bytes(path.read_bytes()[:64])
+        elif rank1_file in ("other_run", "legacy_other_calibration"):
+            (directory / "other_run" / "rank1.pth").replace(path)
+        elif rank1_file == "bad_payload":  # readable, missing one quantizer's state
+            state = safe_load(path)
+            for saved in state["quantizer_states"].values():
+                del saved["metadata"][next(iter(saved["metadata"]))]
+            safe_save(state, path)
+        elif (
+            rank1_file == "missing_tensors"
+        ):  # readable, one quantizer's tensors gone, not its state
+            state = safe_load(path)
+            for saved in state["quantizer_states"].values():
+                del saved["state_dict"][next(n for n, t in saved["state_dict"].items() if t)]
+            safe_save(state, path)
+        else:
+            state = safe_load(path)
+            if rank1_file == "older":  # saved after calibrating, before scoring
+                state["candidate_stats"] = {}
+            elif rank1_file == "other_setup":  # from a search whose groups resolved otherwise
+                state["resolved_search_setup_signature"] = ()
+            elif rank1_file == "other_scoring":  # at the same progress, with other path settings
+                state["scoring_signature"] = {"num_path_nodes": -1}
+            else:  # at the same progress and setup, scored on other data
+                for stats in state["candidate_stats"].values():
+                    stats["scores"] = [None if s is None else s + 1.0 for s in stats["scores"]]
+            safe_save(state, path)
+    # Rank 1 alone would calibrate or score again, refuse its setup or fail to load its file, while
+    # rank 0 went on: every rank raises instead, rank 0 naming rank 1's failure to load.
+    if rank1_file == "truncated":
+        error, match = (
+            (RuntimeError, "rank 1 failed to compute") if rank == 0 else (Exception, None)
+        )
+    elif rank1_file == "of_a_larger_run":
+        error, match = ValueError, "written by a run of 4 ranks"
+    elif rank1_file == "under_other_groups":
+        error, match = ValueError, "parallel groups"
+    elif rank1_file == "other_formats":
+        error, match = ValueError, "same arguments"
+    elif rank1_file == "legacy_other_calibration":
+        error, match = ValueError, "hold other calibrations"
+    elif rank1_file in ("bad_payload", "missing_tensors"):  # refused as restored, on every rank
+        error, match = (
+            (RuntimeError, "Extra keys")
+            if rank == 1 and rank1_file == "bad_payload"
+            else (ValueError, "holds no tensors")
+            if rank == 1
+            else (RuntimeError, "rank 1 failed to compute AutoQuantize restored calibration")
+        )
+    else:
+        error, match = ValueError, "checkpoint at the same progress"
+    formats = (mtq.INT8_DEFAULT_CFG,) if rank1_file == "other_formats" and rank == 1 else None
+    with bounded_collectives(), pytest.raises(error, match=match):
+        search(**({"formats": formats} if formats else {}))
+
+
+@pytest.mark.parametrize(
+    "rank1_file",
+    [
+        "missing",
+        "older",
+        "other_setup",
+        "other_scoring",
+        "other_scores",
+        "other_run",
+        "of_a_larger_run",
+        "under_other_groups",
+        "other_formats",
+        "other_disabled_layers_fresh",
+        "bad_payload",
+        "missing_tensors",
+        "legacy_other_calibration",
+        "truncated",
+    ],
+)
+def test_resume_from_another_point_on_one_rank_raises_on_every_rank(
+    cpu_dist_workers, tmp_path, rank1_file
+):
+    cpu_dist_workers.run(
+        _test_resume_from_another_point_on_one_rank, directory=tmp_path, rank1_file=rank1_file
+    )
+
+
+def _test_resume_with_the_same_nan_diagnostics_on_every_rank(rank, size, directory):
+    torch.manual_seed(rank)
+    data_loader = [SimpleLinear().get_input() for _ in range(2)]
+
+    def search():
+        return mtq.auto_quantize(
+            SimpleLinear(),
+            constraints={"effective_bits": 11.0},
+            quantization_formats=[mtq.INT8_SMOOTHQUANT_CFG],
+            data_loader=data_loader,
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, data: output.sum(),
+            num_calib_steps=2,
+            num_score_steps=2,
+            method="aumann_shapley",
+            checkpoint=str(directory),
+        )[1]
+
+    searched = search()
+    # The NaN diagnostics a damage model records when it scored no tokens, on every rank alike.
+    path = directory / f"rank{rank}.pth"
+    state = safe_load(path)
+    state["damage_model"] = {
+        **state["damage_model"],
+        "completeness": float("nan"),
+        "f_corner": float("nan"),
+    }
+    safe_save(state, path)
+    with bounded_collectives():
+        assert search()["best"]["recipe"] == searched["best"]["recipe"]
+
+
+def test_resume_with_the_same_nan_diagnostics_on_every_rank(cpu_dist_workers, tmp_path):
+    cpu_dist_workers.run(
+        _test_resume_with_the_same_nan_diagnostics_on_every_rank, directory=tmp_path
+    )
+
+
+def _test_search_on_ranks_of_their_own_groups(rank, size, directory, regroup):
+    # Each rank a tensor-parallel group of its own, as ranks of other expert-parallel rows or TP
+    # pairs hold: their files record different groups, which each rank checks against its own.
+    own = [torch.distributed.new_group([r]) for r in range(size)]
+    torch.manual_seed(rank)
+    data_loader = [SimpleLinear().get_input() for _ in range(2)]
+
+    def search(module_search_spaces=None, own_groups=True):
+        model = SimpleLinear()
+        for module in model.modules():
+            if isinstance(module, torch.nn.Linear) and own_groups:
+                module._parallel_state = ParallelState(None, tensor_parallel_group=own[rank])
+        return mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 11.0},
+            quantization_formats=[mtq.INT8_SMOOTHQUANT_CFG],
+            data_loader=data_loader,
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, data: output.sum(),
+            num_calib_steps=2,
+            num_score_steps=2,
+            module_search_spaces=module_search_spaces,
+            checkpoint=None if regroup else str(directory),
+        )[1]
+
+    try:
+        with pytest.MonkeyPatch.context() as patch, bounded_collectives():
+            if regroup:  # the same arguments, but rank 0 alone groups two layers into one decision
+
+                def pair(model, name):
+                    paired = rank == 0 or regroup == "rescored"
+                    return "pair" if paired and name in ("net.0", "net.2") else None
+
+                rules = [*AutoQuantizeGradientSearcher.quant_grouping_rules, pair]
+                patch.setattr(AutoQuantizeGradientSearcher, "quant_grouping_rules", rules)
+                if regroup == "rescored":  # the same groups, but rank 0 alone scores the pair whole
+
+                    def container(model, name):
+                        return "net" if rank == 0 and name in ("net.0", "net.2") else None
+
+                    rules = [*AutoQuantizeGradientSearcher.score_module_rules, container]
+                    patch.setattr(AutoQuantizeGradientSearcher, "score_module_rules", rules)
+                if regroup == "under_a_rule":  # for net.0 alone, which only rank 0's pair splits
+                    error, match = (
+                        (ValueError, "partially matches")
+                        if rank == 0
+                        else (RuntimeError, "rank 0 failed to compute AutoQuantize weight layouts")
+                    )
+                    rule = {
+                        "module_name_patterns": ["*net.0"],
+                        "quantization_formats": [mtq.INT8_SMOOTHQUANT_CFG],
+                    }
+                    with pytest.raises(error, match=match):
+                        search([rule])
+                    return
+                with pytest.raises(ValueError, match="out of step"):
+                    search()
+                return
+            searched = search()
+            assert search()["candidate_stats"] == searched["candidate_stats"]
+            # A group of one rank shards nothing: resumed without it, as from a one-rank load.
+            assert search(own_groups=False)["candidate_stats"] == searched["candidate_stats"]
+            # Every rank returns the same state, but for its own calibrations.
+            states = [None] * size
+            shared = {key: value for key, value in searched.items() if key != "quantizer_states"}
+            torch.distributed.all_gather_object(states, shared)
+            assert states[0] == states[1]
+    finally:
+        torch.distributed.destroy_process_group(own[rank])
+
+
+@pytest.mark.parametrize(
+    "regroup",
+    [None, "alone", "rescored", "under_a_rule"],
+    ids=[
+        "resumes",
+        "grouped_otherwise_on_one_rank",
+        "scored_otherwise_on_one_rank",
+        "group_refused_on_one_rank",
+    ],
+)
+def test_search_on_ranks_of_their_own_groups(cpu_dist_workers, tmp_path, regroup):
+    """Ranks holding groups of their own resume each from its own file, and ranks that resolve
+    other search groups from the same arguments, or that one rank's rule refuses, fail the search on
+    every rank."""
+    cpu_dist_workers.run(
+        _test_search_on_ranks_of_their_own_groups, directory=tmp_path, regroup=regroup
+    )
+
+
+def _test_checkpoint_save_failing_on_one_rank(rank, size, directory, step):
+    torch.manual_seed(rank)
+    data_loader = [SimpleLinear().get_input() for _ in range(2)]
+    fails = rank == 1
+    if fails and step == "write":  # a file where rank 1's checkpoint directory would be
+        (directory / "file").write_text("")
+    checkpoint = (
+        directory / "file" / "search" if fails and step == "write" else directory / "search"
+    )
+    error, match = {
+        "write": (NotADirectoryError, None),
+        "rename": (PermissionError, "read-only"),
+    }[step]
+    if not fails:
+        label = {"write": "", "rename": r" \(rename\)"}[step]
+        error, match = (
+            RuntimeError,
+            f"rank 1 failed to compute AutoQuantize checkpoint save{label}:",
+        )
+    replace = os.replace
+
+    def replace_unless_staged(src, dst):
+        if str(src).endswith(".saving"):
+            raise PermissionError("read-only")
+        replace(src, dst)
+
+    renames = (
+        mock.patch("os.replace", replace_unless_staged)
+        if fails and step == "rename"
+        else nullcontext()
+    )
+    with bounded_collectives(), renames, pytest.raises(error, match=match):
+        mtq.auto_quantize(
+            SimpleLinear(),
+            constraints={"effective_bits": 11.0},
+            quantization_formats=[mtq.INT8_SMOOTHQUANT_CFG],
+            data_loader=data_loader,
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, data: output.sum(),
+            num_calib_steps=2,
+            num_score_steps=2,
+            checkpoint=str(checkpoint),
+        )
+    if step == "write":
+        # Rank 0 wrote its file but kept none: a file ahead of rank 1's would fail the next resume.
+        assert not checkpoint.exists() or not any(checkpoint.iterdir())
+
+
+@pytest.mark.parametrize("step", ["write", "rename"])
+def test_checkpoint_save_failing_on_one_rank_raises_on_every_rank(cpu_dist_workers, tmp_path, step):
+    cpu_dist_workers.run(_test_checkpoint_save_failing_on_one_rank, directory=tmp_path, step=step)
+
+
+def test_checkpoint_save_writes_through_no_link(tmp_path):
+    """Links planted at the staged name a save once used, or at its path, redirect nothing."""
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"kept")
+    path = tmp_path / "search.pth"
+    (tmp_path / "search.pth.saving").symlink_to(victim)
+    path.symlink_to(victim)
+    searcher = SimpleNamespace(
+        _get_checkpoint_path=lambda: str(path), state_dict=lambda: {"step": 1}
+    )
+    _save_together(searcher, verbose=False, label="AutoQuantize checkpoint save")
+    assert victim.read_bytes() == b"kept"
+    assert not path.is_symlink()
+    assert safe_load(path) == {"step": 1}
+
+
+def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault):
+    # Rank 1 alone names a method that does not exist, makes its loss's gradients infinite, is a
+    # pipeline stage of its own whose layers, one of them left unquantized, miss the budget, holds
+    # the vocab-sharded output layer aumann_shapley refuses, or fails its solve.
+    own = [torch.distributed.new_group([r]) for r in range(size)] if fault == "budget" else None
+    torch.manual_seed(0)
+    model = SimpleLinear(add_linear=fault == "budget" and rank == 1)
+    if own is not None:
+        for module in model.modules():
+            if isinstance(module, torch.nn.Linear):
+                module._parallel_state = ParallelState(own[rank])
+    scale = float("inf") if fault == "nonfinite" and rank == 1 else 1.0
+    label, error, match = {
+        "method": ("AutoQuantize setup", ValueError, "Invalid method"),
+        "nonfinite": ("AutoQuantize finite gradients", RuntimeError, "Non-finite output gradients"),
+        "budget": ("AutoQuantize budget", ValueError, "infeasible"),
+        "vocab": ("aumann_shapley vocabulary", NotImplementedError, "vocab-sharded"),
+        "solve": ("AutoQuantize solve", RuntimeError, "solver failed"),
+    }[fault]
+    if rank == 0:
+        error, match = RuntimeError, f"rank 1 failed to compute {label}"
+    method = "aumann_shapley" if fault == "vocab" else None
+    if fault == "method" and rank == 1:
+        method = "no_such_method"
+    patches = {
+        "vocab": mock.patch.object(
+            AutoQuantizeAumannShapleySearcher, "_loss_is_vocab_sharded", return_value=True
+        ),
+        "solve": mock.patch.object(
+            AutoQuantizeGradientSearcher,
+            "run_search_with_stats",
+            side_effect=RuntimeError("solver failed"),
+        ),
+    }
+    patch = patches[fault] if rank == 1 and fault in patches else nullcontext()
+    try:
+        with bounded_collectives(), patch, pytest.raises(error, match=match):
+            mtq.auto_quantize(
+                model,
+                constraints={"effective_bits": 4.5 if fault == "budget" else 11.0},
+                quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
+                data_loader=[model.get_input()],
+                forward_step=lambda model, batch: model(batch),
+                loss_func=None if fault == "vocab" else lambda output, data: output.sum() * scale,
+                num_calib_steps=1,
+                num_score_steps=1,
+                method=method,
+                disabled_layers=["*linear1*"],
+            )
+    finally:
+        if own is not None:
+            torch.distributed.destroy_process_group(own[rank])
+
+
+@pytest.mark.parametrize("fault", ["method", "nonfinite", "budget", "vocab", "solve"])
+def test_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, fault):
+    cpu_dist_workers.run(_test_refused_on_one_rank_raises_on_every_rank, fault=fault)
+
+
+class _UnstartableLoader:
+    """A data loader whose workers fail to start."""
+
+    def __iter__(self):
+        raise OSError("Too many open files")
+
+
+def _test_fsdp2_step_refused_on_one_rank(rank, size, fault):
+    torch.manual_seed(0)
+    model = SimpleLinear()
+    fully_shard(model, mesh=init_device_mesh("cpu", (size,)))
+    # Rank 1 has one batch where rank 0 has two, whose FSDP2 gathers would leave rank 0 waiting, a
+    # loader that fails to start, or infinite gradients, which fail the search at the next step.
+    torch.manual_seed(rank)
+    num_batches = size - rank if fault == "unequal_batches" else size
+    data_loader = [SimpleLinear.get_input() for _ in range(num_batches)]
+    if fault == "unstartable_loader" and rank == 1:
+        data_loader = _UnstartableLoader()
+    scale = float("inf") if fault == "nonfinite" and rank == 1 else 1.0
+    scored = []
+
+    def loss_func(output, _):
+        scored.append(None)
+        return output.sum() * scale
+
+    error, match = {
+        "unequal_batches": (ValueError, "same number of batches"),
+        "unstartable_loader": (OSError, "Too many open files"),
+        "nonfinite": (RuntimeError, "Non-finite output gradients"),
+    }[fault]
+    if fault == "unstartable_loader" and rank == 0:
+        error, match = RuntimeError, "rank 1 failed to compute AutoQuantize batch"
+    with bounded_collectives(), pytest.raises(error, match=match):
+        mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 11.0},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG],
+            data_loader=data_loader,
+            forward_step=lambda model, batch: model(batch),
+            loss_func=loss_func,
+            num_calib_steps=size,
+            num_score_steps=size,
+        )
+    if fault == "nonfinite":
+        assert len(scored) == 1  # not every step: each step's batch check carries the failure
+
+
+@pytest.mark.parametrize("fault", ["unequal_batches", "unstartable_loader", "nonfinite"])
+def test_fsdp2_step_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, fault):
+    cpu_dist_workers.run(_test_fsdp2_step_refused_on_one_rank, fault=fault)
+
+
 def _test_data_parallel_moe_score_module(rank, size):
     torch.manual_seed(1234)
     model = _ScoredMoeModel()
@@ -1202,6 +1703,72 @@ def _test_data_parallel_moe_score_module(rank, size):
 
 def test_data_parallel_moe_score_module(cpu_dist_workers):
     cpu_dist_workers.run(_test_data_parallel_moe_score_module)
+
+
+def _test_routes_differing_on_one_rank(rank, size, formats):
+    model = SimpleLinear()
+    # Rank 0 asks for a weight search, rank 1 for a KV-cache search of the same model, with or
+    # without the formats that search needs.
+    kv_cache = {"cost_model": "kv_cache"} if rank == 1 else {}
+    if formats:
+        error, match = ValueError, "Some ranks ask for a KV-cache search"
+    elif rank == 0:
+        error, match = RuntimeError, "rank 1 failed to compute AutoQuantize arguments"
+    else:
+        error, match = ValueError, "non-empty quantization_formats"
+    with bounded_collectives(), pytest.raises(error, match=match):
+        mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 8.0, **kv_cache},
+            quantization_formats=[mtq.INT8_DEFAULT_CFG] if formats or rank == 0 else None,
+            data_loader=[model.get_input()],
+            forward_step=lambda model, batch: model(batch),
+            loss_func=lambda output, _: output.sum(),
+            num_calib_steps=1,
+            num_score_steps=1,
+        )
+    assert not any(isinstance(module, TensorQuantizer) for module in model.modules())
+
+
+@pytest.mark.parametrize("formats", [True, False], ids=["with_formats", "without_formats"])
+def test_routes_differing_on_one_rank_raise_on_every_rank(cpu_dist_workers, formats):
+    cpu_dist_workers.run(_test_routes_differing_on_one_rank, formats=formats)
+
+
+def _test_weight_layouts_of_modules_in_another_order(rank, size, groups):
+    # Two projections of different sizes, plain shards summed over a group of every rank, which
+    # rank 1 alone registers in the other order: both over one group, or each over its own group
+    # of the same ranks, where only the order across the groups differs.
+    other = torch.distributed.new_group() if groups == "two" else None
+    if other is not None:
+        torch.distributed.barrier(group=other)
+    modules = [mtq.quantize(torch.nn.Linear(n, n), mtq.INT8_DEFAULT_CFG) for n in (4, 8)]
+    modules[0].parallel_state = ParallelState(-1, expert_model_parallel_group=None)
+    modules[1].parallel_state = ParallelState(-1, expert_model_parallel_group=other)
+    hparam = QuantRecipeHparam(
+        [QuantRecipe(mtq.INT8_DEFAULT_CFG)], quant_modules=modules if rank == 0 else modules[::-1]
+    )
+    names = {id(module): f"proj{i}" for i, module in enumerate(modules)}
+    try:
+        with bounded_collectives(), pytest.raises(ValueError, match="out of step"):
+            all_reduce(
+                "AutoQuantize weight layouts",
+                lambda: _weight_layouts_by_group([hparam], names),
+                _refuse_unlike_layouts,
+            )
+    finally:
+        if other is not None:
+            torch.distributed.destroy_process_group(other)
+
+
+@pytest.mark.parametrize("groups", ["one", "two"])
+def test_weight_layouts_of_modules_in_another_order_on_one_rank_raise_on_every_rank(
+    cpu_dist_workers, groups
+):
+    """Ranks that would sum the same groups for different modules, here two modules of different
+    sizes registered in the other order on one rank, fail the cost's preflight on every rank, also
+    when each sums over its own group of the same ranks."""
+    cpu_dist_workers.run(_test_weight_layouts_of_modules_in_another_order, groups=groups)
 
 
 def test_score_hparam_registration_preserves_order():
