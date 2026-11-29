@@ -822,12 +822,13 @@ def _auto_quantize_kv_cache(
     plan = dist.recorded_distribution_plan(model)
     ep_mesh = None
 
-    def check_layout() -> None:
+    def check_layout() -> tuple[list[int], str] | None:
         nonlocal ep_mesh
         # Before anything converts the model: an expert-parallel plan without its mesh raises here.
         ep_mesh = (
             expert_parallel_mesh(model) if plan is not None and plan.is_expert_parallel else None
         )
+        mesh = _expert_parallel_mesh_of(model, ep_mesh) if ep_mesh is not None else None
         # The routed experts' DTensors on the expert-parallel load's layout and FSDP2's own are
         # not tensor parallelism; without expert parallelism an FSDP2 model is exempt whole.
         if (
@@ -839,11 +840,12 @@ def _auto_quantize_kv_cache(
                 "Distributed KV-cache AutoQuantize supports DP/FSDP2 and EP, not TP."
             )
         _validate_parallel_state(model)
+        return mesh
 
     if dist.is_distributed_run():
         # Each rank checks its own mesh and shards in one collective: one refusing alone would
         # leave the others waiting in the search's first collective.
-        dist.all_reduce("KV-cache AutoQuantize layout", check_layout, lambda _: None)
+        dist.all_reduce("KV-cache AutoQuantize layout", check_layout, _refuse_unlike_meshes)
     else:
         check_layout()
     if method not in (None, "kl_div"):
@@ -1306,15 +1308,6 @@ def auto_quantize(
             )
         if kv_search and options:
             raise ValueError("cost_model='kv_cache' does not accept method-specific options.")
-        plan = dist.recorded_distribution_plan(model)
-        # Before anything converts the model.
-        if kv_search and plan is not None and plan.is_expert_parallel:
-            raise NotImplementedError(
-                "KV-cache AutoQuantize does not support a model whose experts are sharded over "
-                f"{plan.ep_size} ranks yet: its forwards would run the experts without the "
-                "expert-parallel forwards that quantization replaces. Search the KV cache in a "
-                "single process."
-            )
         return kv_search
 
     def refuse_other_routes(routes: list[bool]) -> bool:
