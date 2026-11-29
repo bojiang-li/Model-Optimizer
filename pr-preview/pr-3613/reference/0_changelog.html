@@ -2,7 +2,7 @@
 <html lang="en" data-accent-color="green" data-content_root="../">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Changelog - Model Optimizer 0.0.1.dev1+g586d39458</title><link rel="index" title="Index" href="../genindex.html" /><link rel="search" title="Search" href="../search.html" /><link rel="next" title="modelopt API" href="1_modelopt_api.html" /><link rel="prev" title="All GitHub Examples" href="../examples/0_all_examples.html" /><script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Changelog - Model Optimizer 0.0.1.dev1+g09b485d80</title><link rel="index" title="Index" href="../genindex.html" /><link rel="search" title="Search" href="../search.html" /><link rel="next" title="modelopt API" href="1_modelopt_api.html" /><link rel="prev" title="All GitHub Examples" href="../examples/0_all_examples.html" /><script>
     function setColorMode(t){let e=document.documentElement;e.setAttribute("data-color-mode",t);let a=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches,s=t;"auto"===t&&(s=a?"dark":"light"),"light"===s?(e.classList.remove("dark"),e.classList.add("light")):(e.classList.remove("light"),e.classList.add("dark"))}
     setColorMode(localStorage._theme||"auto");
   </script><link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=e1a1ceaf" />
@@ -501,7 +501,7 @@ data-aria-dark="Switch to auto color mode">
 </ul>
 <p><strong>Backward Breaking Changes</strong></p>
 <ul class="simple">
-<li><p>A distributed <code class="docutils literal notranslate"><span class="pre">mtq.auto_quantize</span></code> weight search now resumes only when every rank holds its own file from the same run, world size, distribution plan and parallel groups and searches the same layers with the same arguments, so pipeline-parallel searches, whose stages search different layers, no longer resume, and one process no longer resumes a file that a run of several ranks wrote. Use a new checkpoint path, or re-solve the saved scores with <code class="docutils literal notranslate"><span class="pre">mtq.get_auto_quantize_config(search_state,</span> <span class="pre">constraints)</span></code>, which quantizes only the layers the file scored: a pipeline stage’s own.</p></li>
+<li><p>A distributed <code class="docutils literal notranslate"><span class="pre">mtq.auto_quantize</span></code> weight search now resumes only when every rank holds its own file from the same run, world size, distribution plan and parallel groups and searches the same layers with the same arguments, so pipeline-parallel searches, whose stages search different layers, no longer resume, a run that shards weights over tensor or expert parallelism no longer resumes a calibrated file written before this release, and one process no longer resumes a file that a run of several ranks wrote. Start over with a new checkpoint path, or re-solve the saved scores with <code class="docutils literal notranslate"><span class="pre">mtq.get_auto_quantize_config(search_state,</span> <span class="pre">constraints)</span></code>, which quantizes only the layers the file scored: a pipeline stage’s own.</p></li>
 </ul>
 <p><strong>Deprecations</strong></p>
 <p><strong>Bug Fixes</strong></p>
