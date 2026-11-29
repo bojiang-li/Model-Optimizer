@@ -1204,8 +1204,9 @@ def auto_quantize(
         A process that batches the data otherwise can pick other formats, e.g. under a loss
         averaged over each batch's tokens. Every rank must pass the same arguments, rules and
         checkpoint files of one run: the ranks refuse together what they can tell apart, but a rank
-        that fails in the middle of a forward, e.g. out of memory, leaves the others in that
-        forward's collectives, for the launcher (torchrun) to tear the job down.
+        whose forward, loss or backward fails, e.g. out of memory, leaves the others waiting, in
+        that step's collectives or the search's next one, for the launcher (torchrun) to tear the
+        job down.
 
     .. note::
 
@@ -1217,10 +1218,22 @@ def auto_quantize(
     def check_arguments() -> bool:
         # What either route checks before its first collective, and the MODELOPT_* variables its
         # readers parse once the model has begun to change. Returns the route.
-        if quantization_formats is not None and (
-            isinstance(quantization_formats, str) or not isinstance(quantization_formats, Sequence)
-        ):
-            raise TypeError("`quantization_formats` must be a sequence of formats.")
+        nonlocal quantization_formats
+        if quantization_formats is not None:
+            if isinstance(quantization_formats, str) or not isinstance(
+                quantization_formats, Sequence
+            ):
+                raise TypeError("`quantization_formats` must be a sequence of formats.")
+            quantization_formats = list(quantization_formats)  # one failing to read fails here
+        plan = dist.recorded_distribution_plan(model)
+        if plan is not None and plan.is_expert_parallel:  # before anything converts the model
+            raise NotImplementedError(
+                f"auto_quantize does not support a model whose experts are sharded over "
+                f"{plan.ep_size} ranks yet: its forwards would run the experts without the "
+                "expert-parallel forwards that quantization replaces and distributed_forward_loop "
+                "restores. Quantize it with mtq.quantize through distributed_forward_loop, or "
+                "AutoQuantize in a single process."
+            )
         _parse_variables()
         _, options = _parse_auto_quantize_method(method)
         kv_search = constraints is not None and constraints.get("cost_model") == COST_MODEL_KV_CACHE
@@ -1249,16 +1262,6 @@ def auto_quantize(
         if dist.is_distributed_run()
         else check_arguments()
     )
-    plan = dist.recorded_distribution_plan(model)
-    if plan is not None and plan.is_expert_parallel:  # before anything converts the model
-        raise NotImplementedError(
-            f"auto_quantize does not support a model whose experts are sharded over {plan.ep_size} "
-            "ranks yet: its forwards would run the experts without the expert-parallel forwards "
-            "that quantization replaces and distributed_forward_loop restores. Quantize it with "
-            "mtq.quantize through distributed_forward_loop, or AutoQuantize in a single process."
-        )
-    if quantization_formats is not None:
-        quantization_formats = list(quantization_formats)
     method_name, method_config = _parse_auto_quantize_method(method)
     if is_kv_search:
         assert constraints is not None and quantization_formats is not None

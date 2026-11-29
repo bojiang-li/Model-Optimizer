@@ -17,6 +17,7 @@ import copy
 import io
 import os
 import warnings
+from collections.abc import Sequence
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
@@ -1212,13 +1213,17 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
             num_calib_steps=2,
             num_score_steps=2,
             method="aumann_shapley" if rank1_file == "other_scoring" else None,
-            checkpoint=str(checkpoint),
+            checkpoint=checkpoint and str(checkpoint),
             disabled_layers=disabled_layers,
         )
 
-    if rank1_file == "other_disabled_layers_fresh":  # rank 1 starts the search with other arguments
+    fresh = {  # rank 1 starts the search with other arguments, or without a checkpoint
+        "other_disabled_layers_fresh": {"disabled_layers": ["*net.2*"]},
+        "without_checkpoint_fresh": {"checkpoint": None},
+    }
+    if rank1_file in fresh:
         with bounded_collectives(), pytest.raises(ValueError, match="same arguments"):
-            search(disabled_layers=["*net.2*"] if rank == 1 else None)
+            search(**(fresh[rank1_file] if rank == 1 else {}))
         return
     rng = torch.get_rng_state()
     search()
@@ -1321,6 +1326,7 @@ def _test_resume_from_another_point_on_one_rank(rank, size, directory, rank1_fil
         "under_other_groups",
         "other_formats",
         "other_disabled_layers_fresh",
+        "without_checkpoint_fresh",
         "bad_payload",
         "missing_tensors",
         "legacy_other_calibration",
@@ -1516,6 +1522,23 @@ def test_checkpoint_save_failing_on_one_rank_raises_on_every_rank(cpu_dist_worke
     cpu_dist_workers.run(_test_checkpoint_save_failing_on_one_rank, directory=tmp_path, step=step)
 
 
+def test_checkpoint_save_keeps_the_checkpoint_mode(tmp_path):
+    """A re-save keeps an owner-only checkpoint owner-only, as a write over it would."""
+    path = tmp_path / "search.pth"
+    path.write_bytes(b"")
+    path.chmod(0o600)
+    searcher = SimpleNamespace(
+        _get_checkpoint_path=lambda: str(path), state_dict=lambda: {"step": 1}
+    )
+    umask = os.umask(0o022)  # under which a new file is 0o644
+    try:
+        _save_together(searcher, verbose=False, label="AutoQuantize checkpoint save")
+    finally:
+        os.umask(umask)
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert safe_load(path) == {"step": 1}
+
+
 def test_checkpoint_save_writes_through_no_link(tmp_path):
     """Links planted at the staged name a save once used, or at its path, redirect nothing."""
     victim = tmp_path / "victim"
@@ -1532,10 +1555,21 @@ def test_checkpoint_save_writes_through_no_link(tmp_path):
     assert safe_load(path) == {"step": 1}
 
 
+class _UnreadableFormats(Sequence):
+    """Formats whose elements fail to read, e.g. from a file system that went away."""
+
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, index):
+        raise OSError("unreadable formats")
+
+
 def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault):
-    # Rank 1 alone names a method that does not exist, makes its loss's gradients infinite, is a
-    # pipeline stage of its own whose layers, one of them left unquantized, miss the budget, holds
-    # the vocab-sharded output layer aumann_shapley refuses, or fails its solve.
+    # Rank 1 alone names a method that does not exist, passes formats it cannot read or a
+    # constraint key no digest sorts, makes its loss's gradients infinite, is a pipeline stage of
+    # its own whose layers, one of them left unquantized, miss the budget, holds the vocab-sharded
+    # output layer aumann_shapley refuses, or fails its solve.
     own = [torch.distributed.new_group([r]) for r in range(size)] if fault == "budget" else None
     torch.manual_seed(0)
     model = SimpleLinear(add_linear=fault == "budget" and rank == 1)
@@ -1550,7 +1584,15 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault):
         "budget": ("AutoQuantize budget", ValueError, "infeasible"),
         "vocab": ("aumann_shapley vocabulary", NotImplementedError, "vocab-sharded"),
         "solve": ("AutoQuantize solve", RuntimeError, "solver failed"),
+        "formats": ("AutoQuantize arguments", OSError, "unreadable formats"),
+        "constraints": ("AutoQuantize checkpoint", TypeError, "not supported between instances"),
     }[fault]
+    constraints = {"effective_bits": 4.5 if fault == "budget" else 11.0}
+    formats = [mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG]
+    if rank == 1 and fault == "constraints":
+        constraints[1] = 0
+    if rank == 1 and fault == "formats":
+        formats = _UnreadableFormats()
     if rank == 0:
         error, match = RuntimeError, f"rank 1 failed to compute {label}"
     method = "aumann_shapley" if fault == "vocab" else None
@@ -1571,8 +1613,8 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault):
         with bounded_collectives(), patch, pytest.raises(error, match=match):
             mtq.auto_quantize(
                 model,
-                constraints={"effective_bits": 4.5 if fault == "budget" else 11.0},
-                quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
+                constraints=constraints,
+                quantization_formats=formats,
                 data_loader=[model.get_input()],
                 forward_step=lambda model, batch: model(batch),
                 loss_func=None if fault == "vocab" else lambda output, data: output.sum() * scale,
@@ -1586,9 +1628,35 @@ def _test_refused_on_one_rank_raises_on_every_rank(rank, size, fault):
             torch.distributed.destroy_process_group(own[rank])
 
 
-@pytest.mark.parametrize("fault", ["method", "nonfinite", "budget", "vocab", "solve"])
+@pytest.mark.parametrize(
+    "fault", ["method", "nonfinite", "budget", "vocab", "solve", "formats", "constraints"]
+)
 def test_refused_on_one_rank_raises_on_every_rank(cpu_dist_workers, fault):
     cpu_dist_workers.run(_test_refused_on_one_rank_raises_on_every_rank, fault=fault)
+
+
+def _test_scoring_option_spelled_otherwise_on_one_rank(rank, size):
+    torch.manual_seed(0)
+    model = SimpleLinear()
+    torch.manual_seed(rank)
+    # Rank 1 names the KL context, the lowest-bit format, by its index: the same option.
+    method = {"method": "kl_div", "context_quant_level": 0 if rank == 1 else "lowest"}
+    with bounded_collectives():
+        _, state = mtq.auto_quantize(
+            model,
+            constraints={"effective_bits": 11.0},
+            quantization_formats=[mtq.INT4_BLOCKWISE_WEIGHT_ONLY_CFG, mtq.INT8_DEFAULT_CFG],
+            data_loader=[model.get_input()],
+            forward_step=lambda model, batch: model(batch),
+            num_calib_steps=1,
+            num_score_steps=1,
+            method=method,
+        )
+    assert state["scoring_config"] == {"context_quant_level": "lowest"}
+
+
+def test_scoring_option_spelled_otherwise_on_one_rank_searches_together(cpu_dist_workers):
+    cpu_dist_workers.run(_test_scoring_option_spelled_otherwise_on_one_rank)
 
 
 class _UnstartableLoader:
@@ -1738,15 +1806,19 @@ def test_routes_differing_on_one_rank_raise_on_every_rank(cpu_dist_workers, form
 def _test_weight_layouts_of_modules_in_another_order(rank, size, groups):
     # Two projections of different sizes, plain shards summed over a group of every rank, which
     # rank 1 alone registers in the other order: both over one group, or each over its own group
-    # of the same ranks, where only the order across the groups differs.
-    other = torch.distributed.new_group() if groups == "two" else None
+    # of the same ranks, where only the order across the groups differs, or which rank 1 alone
+    # scores in the other order, each over its own group of the same ranks.
+    other = torch.distributed.new_group() if groups in ("two", "scores") else None
     if other is not None:
         torch.distributed.barrier(group=other)
     modules = [mtq.quantize(torch.nn.Linear(n, n), mtq.INT8_DEFAULT_CFG) for n in (4, 8)]
     modules[0].parallel_state = ParallelState(-1, expert_model_parallel_group=None)
     modules[1].parallel_state = ParallelState(-1, expert_model_parallel_group=other)
+    reordered = modules if rank == 0 else modules[::-1]
     hparam = QuantRecipeHparam(
-        [QuantRecipe(mtq.INT8_DEFAULT_CFG)], quant_modules=modules if rank == 0 else modules[::-1]
+        [QuantRecipe(mtq.INT8_DEFAULT_CFG)],
+        quant_modules=modules if groups == "scores" else reordered,
+        score_modules=reordered,
     )
     names = {id(module): f"proj{i}" for i, module in enumerate(modules)}
     try:
@@ -1761,13 +1833,13 @@ def _test_weight_layouts_of_modules_in_another_order(rank, size, groups):
             torch.distributed.destroy_process_group(other)
 
 
-@pytest.mark.parametrize("groups", ["one", "two"])
+@pytest.mark.parametrize("groups", ["one", "two", "scores"])
 def test_weight_layouts_of_modules_in_another_order_on_one_rank_raise_on_every_rank(
     cpu_dist_workers, groups
 ):
     """Ranks that would sum the same groups for different modules, here two modules of different
     sizes registered in the other order on one rank, fail the cost's preflight on every rank, also
-    when each sums over its own group of the same ranks."""
+    when each sums over its own group of the same ranks, and when only their scores' order differs."""
     cpu_dist_workers.run(_test_weight_layouts_of_modules_in_another_order, groups=groups)
 
 

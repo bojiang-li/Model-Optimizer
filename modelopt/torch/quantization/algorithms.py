@@ -22,6 +22,7 @@ import gc
 import hashlib
 import numbers
 import os
+import stat
 import types
 import uuid
 import warnings
@@ -948,7 +949,7 @@ def _weight_layouts_by_group(
     By the group's ranks and name, a digest of the modules the cost sums over it, by name and by
     position in the order of all its sums, with the search group each belongs to and its choices,
     which decide how many sums it takes; and of the score modules each search group sums its score
-    over it, in the order ``get_score`` does.
+    over it, by position in the order of all score sums, as ``get_score`` takes them.
     """
     by_group: dict[tuple, list] = defaultdict(list)
     choices = [
@@ -972,15 +973,15 @@ def _weight_layouts_by_group(
                     by_group[tuple(_group_ranks(group)), _group_name(group)].append(
                         (position, module_names.get(id(module)), h, choices[h], kind)
                     )
-    for h, hparam in enumerate(hparams):
-        for score_module in hparam.score_modules:
-            score_state, _ = hparam.score_parallel_state(score_module)
-            if score_state is not None:
-                for kind, group in _parallel_groups(score_state).items():
-                    if group.is_initialized():
-                        by_group[tuple(_group_ranks(group)), _group_name(group)].append(
-                            ("score", h, module_names.get(id(score_module)), kind)
-                        )
+    scored = [(h, module) for h, hparam in enumerate(hparams) for module in hparam.score_modules]
+    for position, (h, score_module) in enumerate(scored):
+        score_state, _ = hparams[h].score_parallel_state(score_module)
+        if score_state is not None:
+            for kind, group in _parallel_groups(score_state).items():
+                if group.is_initialized():
+                    by_group[tuple(_group_ranks(group)), _group_name(group)].append(
+                        ("score", position, h, module_names.get(id(score_module)), kind)
+                    )
     return {
         ranks: hashlib.sha256(repr(modules).encode()).hexdigest()
         for ranks, modules in by_group.items()
@@ -1007,6 +1008,8 @@ def _save_together(searcher: BaseSearcher, verbose: bool, label: str) -> None:
             # A new file of its own: a name another user could have linked elsewhere would write
             # through the link. The rename then replaces any link at the path, never follows it.
             with open(staged, "xb") as f:
+                if os.path.isfile(path) and not os.path.islink(path):  # a re-save keeps its mode
+                    os.chmod(staged, stat.S_IMODE(os.stat(path).st_mode))
                 safe_save(searcher.state_dict(), f)
 
     def rename() -> None:
@@ -1105,13 +1108,15 @@ _RANK_LOCAL_SEARCH_ARGUMENTS = frozenset(
 def _search_arguments(constraints: dict, config: dict) -> str:
     """A digest of the constraints and arguments every rank must search with alike.
 
-    All but a rank's own (its data and checkpoint path) and the callables that run them.
+    All but a rank's own (its data and checkpoint path, though every rank checkpoints or none does)
+    and the callables that run them.
     """
     arguments = {
         key: value
         for key, value in sorted(config.items())
         if key not in _RANK_LOCAL_SEARCH_ARGUMENTS and not callable(value)
     }
+    arguments["checkpoint"] = config.get("checkpoint") is not None
     searched = _comparable([dict(sorted((constraints or {}).items())), arguments])
     return hashlib.sha256(repr(searched).encode()).hexdigest()
 
@@ -1281,11 +1286,14 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
         self._preloaded_state = None
         self.reset_search()
         loaded = False
-        arguments = _search_arguments(constraints, config)
 
         def resume_point():
             nonlocal loaded
             self._check_search_inputs(constraints, config)
+            # The scoring options in the one spelling each scores with, e.g. a KL context's.
+            arguments = _search_arguments(
+                constraints, {**config, **self.scoring_config_from(config)}
+            )
             loaded = self.load_search_checkpoint()
             state = self.state_dict()
             # On several ranks, a file another rank wrote holds other quantizer states, such as other
